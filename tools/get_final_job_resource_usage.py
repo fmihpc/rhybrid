@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Plot Slurm job memory TSV files as PDFs."""
+"""Collect final Slurm statistics and plot job memory data collected by jobmem_watch.py."""
+
+from __future__ import annotations
 
 import argparse
 import csv
@@ -7,21 +9,28 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
+from email.utils import format_datetime
 import os
 from pathlib import Path
 import re
 import sys
+import subprocess
+import time
 import tempfile
 import textwrap
 
-import numpy as np
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
-from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.colors import LogNorm, Normalize
-from matplotlib.ticker import ScalarFormatter
+def load_plotting():
+    """Load optional plotting libraries only when memory data are available."""
+    global np, plt, mdates, PdfPages, LogNorm, Normalize, ScalarFormatter
+    import numpy as np
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from matplotlib.backends.backend_pdf import PdfPages
+    from matplotlib.colors import LogNorm, Normalize
+    from matplotlib.ticker import ScalarFormatter
+
 
 NODE_HEADER = ('timestamp_utc', 'elapsed', 'jobid', 'stepid', 'node', 'node_used',
                'node_available', 'mpi_current', 'mpi_peak')
@@ -32,6 +41,107 @@ MEM_LABELS = ('Whole-node used memory', 'Whole-node available memory',
               'MPI current memory', 'MPI peak memory')
 UNIT_BYTES = {'MiB': 2**20, 'GiB': 2**30, 'TiB': 2**40}
 PAGE_SIZE = (14.4, 8.1)
+
+
+SEPARATOR = '=' * 87
+
+
+def timestamp():
+    return format_datetime(datetime.now().astimezone())
+
+
+def determine_jobid(jobid=None):
+    """Use explicit job ID or the original working-directory detection rules."""
+
+    if not jobid:
+        matches = []
+
+        # Search for slurm-N.out files in the current directory.
+        for path in Path.cwd().glob('slurm-*.out'):
+            match = re.fullmatch(r'slurm-([0-9]+)\.out', path.name)
+            if path.is_file() and match:
+                matches.append(match.group(1))
+
+        if len(matches) == 1:
+            jobid = matches[0]
+        elif len(matches) > 1:
+            raise ValueError(
+                'Multiple slurm-N.out files found.\n'
+                'Please specify a job ID explicitly.'
+            )
+        elif Path('jobid.txt').is_file():
+            with Path('jobid.txt').open(encoding='utf-8', newline='') as file:
+                jobid = file.readline().rstrip('\n')
+        else:
+            raise ValueError('Neither slurm-N.out nor jobid.txt found.')
+
+    if not re.fullmatch(r'[0-9]+', jobid):
+        raise ValueError(f'Invalid job ID: {jobid}')
+
+    return jobid
+
+
+def run_section(report, title, *command):
+    print(f'\n\n{SEPARATOR}\nBEGIN: {title}\n{SEPARATOR}', file=report)
+    report.flush()
+
+    try:
+        result = subprocess.run(
+            command,
+            stdout=report,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        status = result.returncode
+        if status < 0:
+            status = 128 - status  # Bash convention for signal termination.
+    except OSError as error:
+        print(f'{command[0]}: {error}', file=report)
+        status = 127 if isinstance(error, FileNotFoundError) else 126
+
+    if status != 0:
+        print(f'WARNING: {title} failed with exit status {status}', file=report)
+
+    print(f'{SEPARATOR}\nEND: {title}\n{SEPARATOR}', file=report)
+
+
+def collect_statistics(jobid):
+    started = time.monotonic()
+    script_name = Path(__file__).name
+    script_path = Path(__file__).resolve()
+    output_file = Path(f'resource_usage_{jobid}.txt')
+
+    with output_file.open('w', encoding='utf-8') as report:
+        print(f'Time stamp: {timestamp()}\n', file=report)
+        print(f'Script file: {script_path}\n', file=report)
+        print(f'START: {script_name}\n', file=report)
+        print(f'Current folder: {Path.cwd()}', file=report)
+        print(f'Job ID: {jobid}', file=report)
+
+        run_section(
+            report, 'sacct: basics', 'sacct',
+            '--format=JobID,State,Elapsed,Submit,Start,End,AllocCPUS,ReqMem',
+            '-j', jobid,
+        )
+        run_section(
+            report, 'sacct: details', 'sacct',
+            '--format=JobID,State,ExitCode,NTasks,MaxRSS,AveRSS,MaxRSSNode,MaxRSSTask',
+            '-j', jobid,
+        )
+        run_section(report, 'seff', 'seff', '-d', jobid)
+        run_section(report, 'sacct --long', 'sacct', '--long', '-j', jobid)
+        run_section(report, 'sacct --format=ALL', 'sacct', '--format=ALL', '-j', jobid)
+        run_section(report, 'scontrol show job', 'scontrol', 'show', 'job', jobid)
+
+        print(f'\nFINISHED: {script_name}\n', file=report)
+        print(f'Time stamp: {timestamp()}', file=report)
+        elapsed = int(time.monotonic() - started)
+        hours, remainder = divmod(elapsed, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        print(f'Elapsed time: {hours:02d}:{minutes:02d}:{seconds:02d}\n', file=report)
+
+    print(f'Report saved to: {output_file}')
+    return 0
 
 
 def warn(message):
@@ -469,23 +579,28 @@ def has_tsv(path):
 
 def discover(paths):
     found = []
+    missing = 0
     for path in paths or [Path.cwd()]:
         candidates = [path] if has_tsv(path) else sorted(p for p in path.glob('jobmem_*') if has_tsv(p))
         if not candidates:
             warn(f'{path}: no memory TSV files found')
+            missing += 1
         for candidate in candidates:
             resolved = candidate.resolve()
             if resolved not in found:
                 found.append(resolved)
-    return found
+    return found, missing
 
 
-def process_directory(directory, output, args):
+def process_directory(directory, output, args, source_suffix=""):
     nodes, slurm = read_directory(directory)
+    # Job and step IDs prevent reports for different jobs from overwriting
+    # one another now that all PDFs share the working directory.
+    if args.jobid is not None:
+        nodes = [r for r in nodes if r['jobid'] == args.jobid]
+        slurm = [r for r in slurm if r['jobid'] == args.jobid]
     node_groups = grouped(nodes, ('jobid', 'stepid'))
     slurm_groups = grouped(slurm, ('jobid',))
-    jobs = {k[0] for k in node_groups} | {k[0] for k in slurm_groups}
-    multiple = len(node_groups) > 1 or len(jobs) > 1
     count = 0
     for (job, step), rows in sorted(node_groups.items()):
         series = select(align(rows, 'node', MEM_FIELDS), args)
@@ -493,10 +608,11 @@ def process_directory(directory, output, args):
             warn(f'{directory}: no node samples in requested interval for {job}.{step}')
             continue
         summary, individual = build_node_panels(series, args)
-        suffix = f'_{job}_{step}' if multiple else ''
+        prefix = f'jobmem_{job}'
+        suffix = f'_{step}{source_suffix}'
         title = f'Job {job}, step {step} | {len(series.names)} observed nodes'
-        write_pdf(output / f'jobmem{suffix}.pdf', title + ' | Memory summary', directory, summary, series, args)
-        write_pdf(output / f'jobmem_nodes{suffix}.pdf', title + ' | Node memory', directory, individual, series, args)
+        write_pdf(output / f'{prefix}{suffix}.pdf', title + ' | Memory summary', directory, summary, series, args)
+        write_pdf(output / f'{prefix}_nodes{suffix}.pdf', title + ' | Node memory', directory, individual, series, args)
         count += 2
     for (job,), rows in sorted(slurm_groups.items()):
         timeline = [row for row in nodes if row['jobid'] == job]
@@ -504,8 +620,7 @@ def process_directory(directory, output, args):
         if series is None:
             warn(f'{directory}: no Slurm samples in requested interval for {job}')
             continue
-        suffix = f'_{job}' if len(jobs) > 1 else ''
-        write_pdf(output / f'jobmem_slurm{suffix}.pdf', f'Job {job} | Slurm task statistics', directory,
+        write_pdf(output / f'jobmem_{job}_slurm{source_suffix}.pdf', f'Job {job} | Slurm task statistics', directory,
                   build_slurm_panels(series, args), series, args)
         count += 1
     return count
@@ -523,7 +638,12 @@ def finite_number(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('directories', nargs='*', type=Path, help='memory directory or parent containing jobmem_* directories')
+    parser.add_argument('jobid', nargs='?', help='numeric Slurm job ID; auto-detected if omitted')
+    parser.add_argument('--memory-dir', '--directory', dest='directories', action='append', type=Path,
+                        help='memory directory or parent containing jobmem_* directories; repeatable')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--stats-only', action='store_true', help='collect Slurm statistics without plotting')
+    mode.add_argument('--plots-only', action='store_true', help='plot without Slurm commands; all recorded jobs if no job ID')
     parser.add_argument('--layout', choices=('single', 'compact'), default='single')
     parser.add_argument('--scale', choices=('auto', 'lin', 'log'), default='lin', help='numeric axis or heatmap color scale')
     parser.add_argument('--log-decades', type=finite_number, default=2.0)
@@ -533,7 +653,6 @@ def main(argv=None):
     parser.add_argument('--tmin', type=finite_number, metavar='HOURS', help='minimum elapsed job time, even with UTC axis')
     parser.add_argument('--tmax', type=finite_number, metavar='HOURS', help='maximum elapsed job time, even with UTC axis')
     parser.add_argument('--nodes', choices=('auto', 'lines', 'heatmap'), default='auto', help='auto uses heatmaps for more than 16 nodes')
-    parser.add_argument('--output-dir', type=Path, help='alternative output root; multiple input directories get separate subdirectories')
     parser.add_argument('--title', help='report title prefix')
     parser.add_argument('--quiet', action='store_true', help='suppress progress, not warnings')
     args = parser.parse_intermixed_args(argv)
@@ -543,21 +662,40 @@ def main(argv=None):
         parser.error('elapsed time limits must be nonnegative')
     if args.tmin is not None and args.tmax is not None and args.tmin > args.tmax:
         parser.error('--tmin must not exceed --tmax')
-    directories = discover(args.directories)
-    if not directories:
-        return 1
-    if args.output_dir and len(directories) > 1 and len({p.name for p in directories}) != len(directories):
-        parser.error('input directory basenames must be unique when sharing an output root')
-    errors = 0
-    count = 0
-    for directory in directories:
-        output = directory if args.output_dir is None else (args.output_dir / directory.name if len(directories) > 1 else args.output_dir)
+    if args.jobid is not None and not re.fullmatch(r'[0-9]+', args.jobid):
+        parser.error('job ID must contain only decimal digits')
+    if not args.plots_only:
         try:
-            count += process_directory(directory, output, args)
+            args.jobid = determine_jobid(args.jobid)
+            collect_statistics(args.jobid)
+        except (OSError, ValueError) as exc:
+            print(f'ERROR: {exc}', file=sys.stderr)
+            return 1
+    if args.stats_only:
+        return 0
+    directories, missing = discover(args.directories)
+    if not directories:
+        # Accounting is still useful if the optional memory collector was not run.
+        return 1 if args.plots_only or args.directories else 0
+    try:
+        load_plotting()
+    except ImportError as exc:
+        print(f'ERROR: plotting requires NumPy and Matplotlib: {exc}', file=sys.stderr)
+        return 1
+    errors = missing if args.directories else 0
+    count = 0
+    output = Path.cwd()
+    for index, directory in enumerate(directories, 1):
+        # Distinguish input directories without creating output subdirectories.
+        source_suffix = f'_source{index}' if len(directories) > 1 else ''
+        try:
+            count += process_directory(directory, output, args, source_suffix)
         except (OSError, ValueError, csv.Error) as exc:
             print(f'ERROR: {directory}: {exc}', file=sys.stderr)
             errors += 1
-    return 1 if errors or not count else 0
+    if not count:
+        warn('no memory PDFs generated' + (f' for job {args.jobid}' if args.jobid else ''))
+    return 1 if errors or (not count and (args.plots_only or args.directories)) else 0
 
 
 if __name__ == '__main__':

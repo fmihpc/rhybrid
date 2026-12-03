@@ -12,6 +12,7 @@ FILE = NUL-separated list of paths to selected stateNNN.vlsv files
 
 Each selected state file produces one PNG per active parameter
 setting, with three slice panels in each PNG.
+Plotting messages count started PNGs across all workers as (N/Ntotal).
 """
 
 import argparse
@@ -19,7 +20,7 @@ import itertools
 import os
 import re
 from functools import partial
-from multiprocessing import Pool
+from multiprocessing import Pool, Value
 from pathlib import Path
 
 import matplotlib
@@ -76,17 +77,7 @@ PLOT_SETTINGS = []
 
 # Instantaneous parameters
 
-PLOT_SETTINGS.append({
-    "param": "cellB",
-    "type": "magnitude",
-    "str": r"$|cellB|$ [nT]",
-    "log": 1,
-    "lims": (1e-9, 1000e-9),
-    "unit": 1e-9,
-    "colormap": CMAP_SEQUENTIAL,
-    "filename": "B",
-    "sigma": -1,
-})
+PLOT_SETTINGS.append({"param": "cellB", "type": "magnitude", "str": r"$|cellB|$ [nT]", "log": 1, "lims": (1e-9, 1000e-9), "unit": 1e-9, "colormap": CMAP_SEQUENTIAL, "filename": "B", "sigma": -1})
 PLOT_SETTINGS.append({"param": "cellB", "type": "xcomp", "str": r"$cellB_x$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "Bx", "sigma": -1})
 PLOT_SETTINGS.append({"param": "cellB", "type": "ycomp", "str": r"$cellB_y$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "By", "sigma": -1})
 PLOT_SETTINGS.append({"param": "cellB", "type": "zcomp", "str": r"$cellB_z$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "Bz", "sigma": -1})
@@ -94,17 +85,7 @@ PLOT_SETTINGS.append({"param": "faceB", "type": "magnitude", "str": r"$|faceB|$ 
 PLOT_SETTINGS.append({"param": "faceB", "type": "xcomp", "str": r"$faceB_x$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "faceBx", "sigma": -1})
 PLOT_SETTINGS.append({"param": "faceB", "type": "ycomp", "str": r"$faceB_y$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "faceBy", "sigma": -1})
 PLOT_SETTINGS.append({"param": "faceB", "type": "zcomp", "str": r"$faceB_z$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "faceBz", "sigma": -1})
-PLOT_SETTINGS.append({
-    "param": "n_H+sw",
-    "type": "scalar",
-    "str": r"$n$(H$^{+}_\mathrm{sw}$) [m$^{-3}$]",
-    "log": 1,
-    "lims": (1e4, 1e9),
-    "unit": 1,
-    "colormap": CMAP_SEQUENTIAL,
-    "filename": "Hsw_n",
-    "sigma": -1,
-})
+PLOT_SETTINGS.append({"param": "n_H+sw", "type": "scalar", "str": r"$n$(H$^{+}_\mathrm{sw}$) [m$^{-3}$]", "log": 1, "lims": (1e4, 1e9), "unit": 1, "colormap": CMAP_SEQUENTIAL, "filename": "Hsw_n", "sigma": -1})
 PLOT_SETTINGS.append({"param": "n_He++sw", "type": "scalar", "str": r"$n$(He$^{++}_\mathrm{sw}$) [m$^{-3}$]", "log": 1, "lims": (0.04*1e4,0.04*1e9), "unit": 1, "colormap": CMAP_SEQUENTIAL, "filename": "Hesw_n", "sigma": -1})
 PLOT_SETTINGS.append({"param": "n_Na+exo", "type": "scalar", "str": r"$n$(Na$^{+}$) [m$^{-3}$]", "log": 1, "lims": (10,1e10), "unit": 1, "colormap": CMAP_SEQUENTIAL, "filename": "Na_n", "sigma": -1})
 PLOT_SETTINGS.append({"param": "n_O+", "type": "scalar", "str": r"$n$(O$^{+}$) [m$^{-3}$]", "log": 1, "lims": (1,1e7), "unit": 1, "colormap": CMAP_SEQUENTIAL, "filename": "O_n", "sigma": -1})
@@ -147,31 +128,11 @@ PLOT_SETTINGS.append({"param": "T_H+planet", "type": "scalar", "str": r"$T$(H$^{
 
 # Temporally averaged parameters
 
-PLOT_SETTINGS.append({
-    "param": "cellBAverage",
-    "type": "magnitude",
-    "str": r"$|B|$ [nT]",
-    "log": 1,
-    "lims": (1e-9, 1000e-9),
-    "unit": 1e-9,
-    "colormap": CMAP_SEQUENTIAL,
-    "filename": "B_ave_",
-    "sigma": -1,
-})
+PLOT_SETTINGS.append({"param": "cellBAverage", "type": "magnitude", "str": r"$|B|$ [nT]", "log": 1, "lims": (1e-9, 1000e-9), "unit": 1e-9, "colormap": CMAP_SEQUENTIAL, "filename": "B_ave_", "sigma": -1})
 PLOT_SETTINGS.append({"param": "cellBAverage", "type": "xcomp", "str": r"$B_x$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "B_ave_x", "sigma": -1})
 PLOT_SETTINGS.append({"param": "cellBAverage", "type": "ycomp", "str": r"$B_y$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "B_ave_y", "sigma": -1})
 PLOT_SETTINGS.append({"param": "cellBAverage", "type": "zcomp", "str": r"$B_z$ [nT]", "log": 0, "lims": (-120e-9,120e-9), "unit": 1e-9, "colormap": CMAP_DIVERGING, "filename": "B_ave_z", "sigma": -1})
-PLOT_SETTINGS.append({
-    "param": "n_H+sw_ave",
-    "type": "scalar",
-    "str": r"$n$(H$^{+}_\mathrm{sw,ave}$) [m$^{-3}$]",
-    "log": 1,
-    "lims": (1e4, 1e9),
-    "unit": 1,
-    "colormap": CMAP_SEQUENTIAL,
-    "filename": "Hsw_ave_n",
-    "sigma": -1,
-})
+PLOT_SETTINGS.append({"param": "n_H+sw_ave", "type": "scalar", "str": r"$n$(H$^{+}_\mathrm{sw,ave}$) [m$^{-3}$]", "log": 1, "lims": (1e4, 1e9), "unit": 1, "colormap": CMAP_SEQUENTIAL, "filename": "Hsw_ave_n", "sigma": -1})
 PLOT_SETTINGS.append({"param": "n_He++sw_ave", "type": "scalar", "str": r"$n$(He$^{++}_\mathrm{sw,ave}$) [m$^{-3}$]", "log": 1, "lims": (0.04*1e4,0.04*1e9), "unit": 1, "colormap": CMAP_SEQUENTIAL, "filename": "Hesw_ave_n", "sigma": -1})
 PLOT_SETTINGS.append({"param": "n_Na+exo_ave", "type": "scalar", "str": r"$n$(Na$^{+}_\mathrm{ave}$) [m$^{-3}$]", "log": 1, "lims": (10,1e10), "unit": 1, "colormap": CMAP_SEQUENTIAL, "filename": "Na_ave_n", "sigma": -1})
 PLOT_SETTINGS.append({"param": "n_O+_ave", "type": "scalar", "str": r"$n$(O$^{+}_\mathrm{sw,ave}$) [m$^{-3}$]", "log": 1, "lims": (1,1e7), "unit": 1, "colormap": CMAP_SEQUENTIAL, "filename": "O_ave_n", "sigma": -1})
@@ -221,8 +182,8 @@ def parse_arguments():
         parser.error(f"cannot read VLSV folder: {args.run_folder}")
     if not np.isfinite(args.object_radius) or args.object_radius <= 0:
         parser.error("Robject must be positive and finite")
-    if args.ncores != -1 and not (1 <= args.ncores <= 100):
-        parser.error("Ncores must be between 1 and 100, or -1 for header only")
+    if args.ncores != -1 and args.ncores < 1:
+        parser.error("Ncores must be at least 1, or -1 for header only")
 
     try:
         raw = args.file_list.read_bytes()
@@ -518,6 +479,30 @@ def draw_figure(
         raise
 
 
+# Shared by all pool workers; initialized explicitly for fork and spawn.
+_PLOT_COUNTER = None
+_PLOT_TOTAL = 0
+
+
+def initialize_plot_progress(counter, total):
+    """Install the shared count of plots started, not files completed."""
+    global _PLOT_COUNTER, _PLOT_TOTAL
+    _PLOT_COUNTER = counter
+    _PLOT_TOTAL = total
+
+
+def report_plot_progress(path, setting):
+    """Increment and print under one lock so counter lines stay ordered."""
+    message = f"Plotting: {path.name} / {setting['param']} / {setting['type']}"
+    if _PLOT_COUNTER is None:
+        # Preserve direct plot_file() use outside the multiprocessing pool.
+        print(message, flush=True)
+        return
+    with _PLOT_COUNTER.get_lock():
+        _PLOT_COUNTER.value += 1
+        print(f"{message} ({_PLOT_COUNTER.value}/{_PLOT_TOTAL})", flush=True)
+
+
 def plot_file(path, *, settings, output_dir, radius):
     """Read one VLSV file and save one PNG per enabled parameter."""
     reader = rhb.vlsvfile.VlsvReader(str(path))
@@ -533,10 +518,7 @@ def plot_file(path, *, settings, output_dir, radius):
         time_s = reader.read_parameter("time")
 
     for setting in settings:
-        print(
-            f"Plotting: {path.name} / {setting['param']} / {setting['type']}",
-            flush=True,
-        )
+        report_plot_progress(path, setting)
         fig = draw_figure(
             reader, setting, grid, limits, plane_indices, planes,
             time_s, sorted_cell_indices,
@@ -593,7 +575,13 @@ def main():
         radius=args.object_radius,
     )
     print(f"Running with {args.ncores} Python worker processes", flush=True)
-    with Pool(args.ncores) as pool:
+    total_plots = len(files) * len(settings)
+    progress_counter = Value("q", 0)
+    with Pool(
+        args.ncores,
+        initializer=initialize_plot_progress,
+        initargs=(progress_counter, total_plots),
+    ) as pool:
         pool.map(worker, files)
 
 

@@ -392,7 +392,7 @@ def append_tsv(snapshot, output_dir):
                    s.max_rss, s.max_rss_node, s.max_rss_task)
                   for s in snapshot.slurm if "." in s.job_step]
     files.append((output_dir / "jobmem_slurm.tsv", SLURM_HEADER, tsv_text(slurm_rows)))
-    with (output_dir / ".jobmem.lock").open("ab") as lock:
+    with (output_dir / ".jobmem_watch.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         new = [validate_tsv(path, header) for path, header, _ in files]
         for (path, header, data), needs_header in zip(files, new):
